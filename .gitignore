@@ -1,0 +1,10 @@
+build/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.log
+test_out.txt
+echo_out.txt
+echo_err.txt

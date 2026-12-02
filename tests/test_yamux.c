@@ -1,0 +1,302 @@
+#include "mongoose.h"
+#include "yamux.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define TEST_URL "tcp://127.0.0.1:18999"
+#define N_STREAMS 3
+#define PAYLOAD_SIZE (300u * 1024u)
+
+static uint8_t s_payload[PAYLOAD_SIZE];
+static struct mg_mgr s_server_mgr, s_client_mgr;
+static struct mg_connection *s_client_conn;
+static struct yamux_config s_cfg;
+static int s_client_done, s_server_done, s_ping_count, s_failed;
+
+struct echo_state {
+  struct mg_iobuf pending;
+};
+
+struct client_state {
+  size_t sent;
+  size_t received;
+};
+
+static void fail(const char *msg) {
+  fprintf(stderr, "FAIL: %s\n", msg);
+  s_failed = 1;
+}
+
+static void flush_echo(struct yamux_stream *st) {
+  struct echo_state *es = (struct echo_state *) yamux_stream_user_data(st);
+  size_t n = 0;
+  if (es == NULL) return;
+  while (es->pending.len > 0) {
+    if (yamux_stream_write(st, es->pending.buf, es->pending.len, &n) !=
+            YAMUX_OK ||
+        n == 0) {
+      break;
+    }
+    mg_iobuf_del(&es->pending, 0, n);
+  }
+}
+
+static void on_server_yamux(struct yamux_session *s, int ev,
+                            const struct yamux_event_data *ed, void *udata) {
+  (void) udata;
+  switch (ev) {
+    case YAMUX_EV_STREAM_ACCEPTED: {
+      struct yamux_stream *st = yamux_accept_stream(s);
+      struct echo_state *es = (struct echo_state *) mg_calloc(1, sizeof(*es));
+      if (st != NULL && es != NULL) {
+        mg_iobuf_init(&es->pending, 0, 512);
+        yamux_stream_set_user_data(st, es);
+      } else {
+        mg_free(es);
+        fail("accept stream oom");
+      }
+      break;
+    }
+    case YAMUX_EV_STREAM_DATA: {
+      uint8_t buf[16384];
+      size_t n = 0;
+      struct echo_state *es =
+          (struct echo_state *) yamux_stream_user_data(ed->stream);
+      if (es == NULL) break;
+      while (yamux_stream_read(ed->stream, buf, sizeof(buf), &n) == YAMUX_OK &&
+             n > 0) {
+        if (mg_iobuf_add(&es->pending, es->pending.len, buf, n) == 0) {
+          fail("echo buffer oom");
+          break;
+        }
+      }
+      flush_echo(ed->stream);
+      break;
+    }
+    case YAMUX_EV_WINDOW_UPDATE:
+    case YAMUX_EV_WRITABLE:
+      flush_echo(ed->stream);
+      break;
+    case YAMUX_EV_STREAM_EOF:
+      flush_echo(ed->stream);
+      yamux_stream_close(ed->stream);
+      break;
+    case YAMUX_EV_STREAM_CLOSED: {
+      struct echo_state *es =
+          (struct echo_state *) yamux_stream_user_data(ed->stream);
+      s_server_done++;
+      if (es != NULL) {
+        mg_iobuf_free(&es->pending);
+        mg_free(es);
+      }
+      break;
+    }
+    case YAMUX_EV_STREAM_RESET:
+      s_server_done++;
+      break;
+    case YAMUX_EV_PING:
+      s_ping_count++;
+      break;
+    case YAMUX_EV_ERROR:
+      fprintf(stderr, "server yamux error: %s (%s)\n",
+              yamux_error_str((int) ed->code),
+              ed->data != NULL ? (const char *) ed->data : "");
+      fail("server yamux error");
+      break;
+    default:
+      break;
+  }
+}
+
+static void on_server_net(struct mg_connection *c, int ev, void *ev_data) {
+  if (ev == MG_EV_ACCEPT) {
+    if (yamux_attach(c, &s_cfg, on_server_yamux, NULL) == NULL) {
+      c->is_closing = 1;
+      fail("attach server session");
+    }
+  } else if (ev == MG_EV_ERROR) {
+    fail("server tcp error");
+  }
+  (void) ev_data;
+}
+
+static void client_send_more(struct yamux_stream *st) {
+  struct client_state *cs =
+      (struct client_state *) yamux_stream_user_data(st);
+  size_t room, n = 0;
+  if (cs == NULL || cs->sent >= PAYLOAD_SIZE) return;
+  room = yamux_stream_writable(st);
+  if (room == 0) return;
+  if (yamux_stream_write(st, s_payload + cs->sent, PAYLOAD_SIZE - cs->sent,
+                         &n) != YAMUX_OK ||
+      n == 0) {
+    return;
+  }
+  cs->sent += n;
+}
+
+static void on_client_yamux(struct yamux_session *s, int ev,
+                            const struct yamux_event_data *ed, void *udata) {
+  (void) s;
+  (void) udata;
+  switch (ev) {
+    case YAMUX_EV_STREAM_OPENED:
+      client_send_more(ed->stream);
+      break;
+    case YAMUX_EV_STREAM_DATA: {
+      uint8_t buf[16384];
+      size_t n = 0;
+      struct client_state *cs =
+          (struct client_state *) yamux_stream_user_data(ed->stream);
+      while (yamux_stream_read(ed->stream, buf, sizeof(buf), &n) == YAMUX_OK &&
+             n > 0) {
+        if (cs != NULL) {
+          if (memcmp(buf, s_payload + cs->received, n) != 0) {
+            fail("echo payload mismatch");
+          }
+          cs->received += n;
+          if (cs->received == PAYLOAD_SIZE) {
+            yamux_stream_close(ed->stream);
+          }
+        }
+      }
+      break;
+    }
+    case YAMUX_EV_WINDOW_UPDATE:
+    case YAMUX_EV_WRITABLE:
+      client_send_more(ed->stream);
+      break;
+    case YAMUX_EV_STREAM_EOF:
+      yamux_stream_close(ed->stream);
+      break;
+    case YAMUX_EV_STREAM_CLOSED:
+      s_client_done++;
+      if (s_client_done == N_STREAMS && s_ping_count >= 1 &&
+          s_client_conn != NULL) {
+        s_client_conn->is_closing = 1;
+      }
+      break;
+    case YAMUX_EV_STREAM_RESET:
+      s_client_done++;
+      break;
+    case YAMUX_EV_PING:
+      s_ping_count++;
+      break;
+    case YAMUX_EV_ERROR:
+      fprintf(stderr, "client yamux error: %s (%s)\n",
+              yamux_error_str((int) ed->code),
+              ed->data != NULL ? (const char *) ed->data : "");
+      fail("client yamux error");
+      break;
+    default:
+      break;
+  }
+}
+
+static void on_client_net(struct mg_connection *c, int ev, void *ev_data) {
+  if (ev == MG_EV_CONNECT) {
+    int i;
+    struct yamux_session *s = yamux_session_from_conn(c);
+    if (s == NULL) {
+      fail("client session not attached");
+      c->is_closing = 1;
+      return;
+    }
+    for (i = 0; i < N_STREAMS; i++) {
+      struct client_state *cs =
+          (struct client_state *) mg_calloc(1, sizeof(*cs));
+      struct yamux_stream *st =
+          yamux_open_stream(s, (uint8_t) (i % 4), cs);
+      if (st == NULL) {
+        mg_free(cs);
+        fail("open stream");
+        c->is_closing = 1;
+        return;
+      }
+    }
+  } else if (ev == MG_EV_ERROR) {
+    fail("client tcp error");
+  }
+  (void) ev_data;
+}
+
+static int test_frame_codec(void) {
+  uint8_t buf[64];
+  struct yamux_header h;
+  const uint8_t *payload = NULL;
+  yamux_header_encode(buf, YAMUX_FRAME_DATA, YAMUX_FLAG_SYN | YAMUX_FLAG_FIN,
+                      0x01020304u, 5);
+  if (yamux_frame_decode(buf, 12 + 5, &h, &payload) != 1) return -1;
+  if (h.version != YAMUX_VERSION || h.type != YAMUX_FRAME_DATA ||
+      h.flags != (YAMUX_FLAG_SYN | YAMUX_FLAG_FIN) ||
+      h.stream_id != 0x01020304u || h.length != 5 || payload != buf + 12) {
+    return -1;
+  }
+  if (yamux_frame_decode(buf, 14, &h, &payload) != 0) return -1;
+  buf[0] = 9;
+  if (yamux_frame_decode(buf, 12 + 5, &h, &payload) != -1) return -1;
+  return 0;
+}
+
+int main(void) {
+  int i;
+  mg_log_set(MG_LL_NONE);
+  if (test_frame_codec() != 0) {
+    fail("frame codec");
+    return 1;
+  }
+
+  for (i = 0; i < (int) PAYLOAD_SIZE; i++) {
+    s_payload[i] = (uint8_t) (i % 251u);
+  }
+  yamux_config_init(&s_cfg);
+  s_cfg.max_window = YAMUX_DEFAULT_WINDOW;
+  s_cfg.max_frame_size = s_cfg.max_window;
+  s_cfg.keepalive_ms = 20;
+  s_cfg.keepalive_timeout_ms = 500;
+  s_cfg.accept_backlog = 16;
+  s_cfg.stream_tx_high_water = 128u * 1024u;
+  s_cfg.conn_tx_high_water = 512u * 1024u;
+  s_cfg.conn_tx_low_water = 128u * 1024u;
+
+  mg_mgr_init(&s_server_mgr);
+  mg_mgr_init(&s_client_mgr);
+  if (mg_listen(&s_server_mgr, TEST_URL, on_server_net, NULL) == NULL) {
+    fail("listen");
+    return 1;
+  }
+  s_client_conn = yamux_connect(&s_client_mgr, TEST_URL, &s_cfg,
+                                on_client_yamux, NULL, on_client_net, NULL);
+  if (s_client_conn == NULL) {
+    fail("connect");
+    return 1;
+  }
+
+  {
+    uint64_t deadline = mg_millis() + 8000;
+    while (!s_failed && mg_millis() < deadline &&
+           (s_client_done < N_STREAMS || s_server_done < N_STREAMS ||
+            s_ping_count < 1)) {
+      mg_mgr_poll(&s_server_mgr, 0);
+      mg_mgr_poll(&s_client_mgr, 0);
+    }
+  }
+
+  mg_mgr_free(&s_client_mgr);
+  mg_mgr_free(&s_server_mgr);
+
+  if (s_failed) return 1;
+  if (s_client_done != N_STREAMS || s_server_done != N_STREAMS) {
+    fprintf(stderr, "FAIL: streams not completed: client=%d server=%d\n",
+            s_client_done, s_server_done);
+    return 1;
+  }
+  if (s_ping_count < 1) {
+    fprintf(stderr, "FAIL: keepalive pings not received (%d)\n", s_ping_count);
+    return 1;
+  }
+  printf("PASS: %d streams, %u bytes each, %d pings\n", N_STREAMS, PAYLOAD_SIZE,
+         s_ping_count);
+  return 0;
+}

@@ -1,0 +1,6 @@
+[submodule "vendor/mongoose"]
+	path = vendor/mongoose
+	url = https://github.com/cesanta/mongoose.git
+[submodule "vendor/yamux-reference"]
+	path = vendor/yamux-reference
+	url = https://github.com/hashicorp/yamux.git
