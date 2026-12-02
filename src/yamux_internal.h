@@ -28,16 +28,39 @@ struct yamux_stream {
   struct yamux_stream *accept_next; /* 入站 accept 队列 */
 };
 
+/* WebSocket 适配上下文。WS 不能替换 Mongoose 的 mg_ws_cb（pfn），
+ * 因此改为接管 c->fn，并把应用原有的网络回调保存在这里。 */
+struct yx_ws_ctx {
+  struct yamux_session *s;
+  mg_event_handler_t prev_fn;
+  void *prev_fn_data;
+};
+
+/* 自动重连所需的完整连接参数，独立于会话存在。 */
+struct yx_reconnect {
+  struct mg_mgr *mgr;
+  char *url;                       /* 复制后的 URL */
+  char *ws_subprotocol;            /* 复制后的子协议，避免依赖调用方内存 */
+  struct yamux_config cfg;         /* 生效配置，包含传输类型 */
+  yamux_event_handler handler;
+  void *user_data;
+  void (*net_fn)(struct mg_connection *, int, void *);
+  void *net_user_data;
+  uint32_t attempt;                /* 已连续失败次数，用于指数退避 */
+};
+
 /* 会话状态：一条底层 Mongoose 连接对应一个会话。 */
 struct yamux_session {
-  struct mg_connection *c; /* 底层 TCP/TLS 连接 */
+  struct mg_connection *c; /* 底层 TCP/TLS 或 WebSocket 连接 */
   struct yamux_config cfg; /* 生效配置（已做边界修正） */
   yamux_event_handler handler;
   void *user_data;
   mg_event_handler_t prev_pfn; /* 挂载前的网络事件处理器 */
   void *prev_pfn_data;
+  struct yx_ws_ctx *ws_ctx;    /* 仅 WS 使用，指向 c->fn_data */
 
-  struct mg_iobuf frame_rx; /* 跨多次 READ 拼接的半帧缓冲 */
+  struct mg_iobuf frame_rx; /* 跨多次读取拼接的半帧缓冲 */
+  struct mg_iobuf tx_pending; /* WS 握手完成前暂存的控制帧 */
   struct yamux_stream *streams;
   struct yamux_stream *accept_head;
   struct yamux_stream *accept_tail;
@@ -55,12 +78,20 @@ struct yamux_session {
   bool remote_goaway; /* 对端已发出 GOAWAY，不再创建流 */
   bool closed;        /* 会话已终止，不再处理入站帧 */
   bool detaching;     /* 正在卸载，避免重复释放 */
+  bool transport_ready; /* TCP 已连接或 WS 已收到 101，可收发 yamux 帧 */
+  bool suppress_reconnect; /* 应用主动关闭时不触发自动重连 */
   int last_error;
   uint8_t rr[YAMUX_PRIO_COUNT]; /* 每个优先级独立的轮转游标 */
+  struct yx_reconnect *reconnect; /* 由 yamux_connect() 保存，用于自动重连 */
+  uint32_t reconnect_attempt;     /* 当前连续失败次数，连接成功后清零 */
 };
 
 /* Mongoose 连接事件入口，由 yamux_attach() 安装为 c->pfn。 */
 void yx_conn_handler(struct mg_connection *c, int ev, void *ev_data);
+
+/* 传输无关的发送/接收桥接：TCP 直接读写字节流，WS 读写二进制消息。 */
+int yx_send_bytes(struct yamux_session *s, const void *buf, size_t len);
+void yx_read_bytes(struct yamux_session *s, const uint8_t *buf, size_t len);
 
 /* 统一派发事件给应用回调。 */
 void yx_emit(struct yamux_session *s, int ev, struct yamux_stream *st,

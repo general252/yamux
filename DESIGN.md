@@ -122,25 +122,39 @@ FIN 可以附加在最后一个 DATA 帧上；若队列仍有数据，`yamux_str
 - `stream_open_timeout_ms`：SYN 长时间未 ACK 视为对端故障，发送 GOAWAY(ProtocolError) 并排空关闭连接。
 - `stream_close_timeout_ms`：本端 FIN 后等待对端 FIN，超时则发送该流 RST 并回收资源。
 - 协议错误（非法版本/类型、重复 StreamID、窗口溢出、接收窗口超限、帧过大、非法 GOAWAY）统一走 `yx_fail()`：派发 `YAMUX_EV_ERROR`，发送 GOAWAY(ProtocolError)，然后排空关闭。
-- 底层 `MG_EV_ERROR` / `MG_EV_CLOSE`：标记会话关闭，向所有残留流派发 CLOSED 事件，释放流表与会话。应用可在连接重建后重新 `yamux_attach()`；本库不内置自动重连策略。
+- 底层 `MG_EV_ERROR` / `MG_EV_CLOSE` 或 WS CLOSE 控制帧：标记会话关闭，向所有残留流派发 CLOSED 事件，释放流表与会话。
+- 通过 `yamux_connect()` 创建的客户端会话若设置 `auto_reconnect = true`，会在异常断开后按 `reconnect_min_ms` 起、以 2 倍递增、不超过 `reconnect_max_ms` 的退避策略自动重建连接；连接成功或收到 `MG_EV_CONNECT` / `MG_EV_WS_OPEN` 后计数清零。应用主动调用 `yamux_session_close()` 会抑制重连。
+- 重连只重建传输与会话，不自动恢复旧流；应用应在新的 `YAMUX_EV_TRANSPORT_READY` 事件中重新打开业务流。
 
 ## 6. Mongoose 事件循环集成
 
-- `yamux_attach()` 将自身安装为 `c->pfn`，保留并链式调用原有 `pfn`。
-- `MG_EV_READ`：把 `c->recv` 全量搬入会话级重组缓冲 `frame_rx`，逐帧解析并清空 `c->recv`；跨多次 READ 的半帧自动拼接。
-- `MG_EV_WRITE` / `MG_EV_POLL`：调用 `yx_flush()`、`yx_tick()` 处理待发帧、优先级、背压、心跳和超时。
-- `MG_EV_CLOSE`：清理会话。所有 API 必须在运行 `mg_mgr_poll()` 的同一线程/任务中调用；回调内不得阻塞。
+- **TCP**：`yamux_attach()` 将自身安装为 `c->pfn`，保留并链式调用原有 `pfn`。`MG_EV_READ` 把 `c->recv` 全量搬入 `frame_rx`，逐帧解析后清空；跨多次 READ 的半帧自动拼接。
+- **WebSocket**：不能替换 `mg_ws_cb`（否则握手、解帧、掩码与控制帧都会失效）。`yamux_ws_upgrade()` / `yamux_connect()` 改为接管 `c->fn`，保留应用原网络回调。`MG_EV_WS_MSG` 中的二进制消息直接送入同一个 `yx_read_bytes()`；发送统一走 `mg_ws_send(..., WEBSOCKET_OP_BINARY)`。握手前产生的 SYN 等控制帧暂存在 `tx_pending`，收到 `MG_EV_WS_OPEN` 后由 `yx_flush()` 优先发出。
+- `MG_EV_WRITE` / `MG_EV_POLL`：调用 `yx_flush()`、`yx_tick()` 处理待发帧、优先级、背压、心跳和超时。TCP 与 WS 共用同一套逻辑。
+- `MG_EV_CLOSE`：清理会话并恢复原有 `pfn` 或 `fn`。所有 API 必须在运行 `mg_mgr_poll()` 的同一线程/任务中调用；回调内不得阻塞。
+
+### 6.1 协议类型与选择策略
+
+| 场景 | 显式配置 | URL | 说明 |
+|---|---|---|---|
+| 内网 / 低延迟 / 无代理 | `cfg.transport = YAMUX_TRANSPORT_TCP` | `tcp://` | 默认，零额外帧开销，完全向后兼容 |
+| 仅允许 HTTP/HTTPS 出口、存在防火墙或反向代理 | `cfg.transport = YAMUX_TRANSPORT_WEBSOCKET` | `ws://` / `wss://` | 复用 80/443 端口与现有代理基础设施 |
+
+协议**永不自动探测**；调用方必须显式设置 `transport`。库会校验 URL 前缀与配置是否一致，避免误用。默认配置仍为 TCP，旧代码无需修改。
 
 ## 7. 模块结构
 
 ```
-include/yamux.h          公开 API：帧结构、配置、事件、流/会话操作
+include/yamux.h          公开 API：帧结构、传输配置、事件、流/会话操作
 src/yamux_frame.c        帧编解码、配置默认值、枚举字符串
 src/yamux.c              帧处理、流/会话状态机、流控、优先级、心跳、错误恢复
-src/yamux_mongoose.c     c->pfn 适配器、attach/detach、connect 助手
-examples/echo.c          多流 echo 服务端（含背压处理）
-examples/client.c        多优先级流客户端
-tests/test_yamux.c       帧编解码单测 + loopback 集成测试
+src/yamux_mongoose.c     TCP c->pfn / WS c->fn 双适配、attach/upgrade/connect、重连
+examples/echo.c          多流 TCP echo 服务端（含背压处理）
+examples/client.c        多优先级 TCP 客户端
+examples/ws_echo.c       WebSocket echo 服务端（HTTP Upgrade 流程）
+examples/ws_client.c     WebSocket 多流客户端
+tests/test_yamux.c       TCP 帧编解码单测 + loopback 集成测试
+tests/test_yamux_ws.c    WebSocket 建链、窗口流控与半关闭集成测试
 vendor/mongoose/         Mongoose 7.x 源码（git submodule 风格的本地副本）
 vendor/yamux-reference/  官方 Go 实现，仅作为协议参考
 ```
@@ -176,6 +190,36 @@ yamux_stream_write(st, "hello", 5, &n);
 // 结束时调用 yamux_stream_close(st)
 ```
 
+WebSocket 服务端（在 `MG_EV_HTTP_MSG` 中升级）：
+
+```c
+if (ev == MG_EV_HTTP_MSG) {
+  struct mg_http_message *hm = ev_data;
+  struct yamux_config cfg;
+  yamux_config_init(&cfg);
+  cfg.is_client = false;
+  cfg.transport = YAMUX_TRANSPORT_WEBSOCKET;
+  cfg.ws_subprotocol = "yamux";
+  if (mg_match(hm->uri, mg_str("/yamux"), NULL)) {
+    yamux_ws_upgrade(c, hm, &cfg, on_yamux_event, NULL);
+  }
+}
+mg_http_listen(&mgr, "ws://0.0.0.0:9001", on_net, NULL);
+```
+
+WebSocket 客户端：
+
+```c
+struct yamux_config cfg;
+yamux_config_init(&cfg);
+cfg.transport = YAMUX_TRANSPORT_WEBSOCKET;
+cfg.ws_subprotocol = "yamux";
+cfg.auto_reconnect = true;
+c = yamux_connect(&mgr, "ws://127.0.0.1:9001/yamux", &cfg,
+                  on_yamux_event, NULL, on_net, NULL);
+// 在 YAMUX_EV_TRANSPORT_READY 中打开流；重连后也会再次收到该事件
+```
+
 事件回调统一签名：
 
 ```c
@@ -185,12 +229,14 @@ void on_yamux_event(struct yamux_session *s, int ev,
 
 `YAMUX_EV_STREAM_CLOSED` / `YAMUX_EV_STREAM_RESET` 之后，`ed->stream` 指针立即失效，不能再使用。
 
-## 9. 构建与验证
+## 10. 构建与验证
 
 ```sh
 cmake -S . -B build
 cmake --build build
-ctest --test-dir build --output-on-failure     # 帧编解码 + 3 流 * 300KB 回显 + 心跳
+ctest --test-dir build --output-on-failure
+# 测试 1：帧编解码 + TCP 3 流 * 300KB 回显 + 心跳
+# 测试 2：WebSocket Upgrade + 2 流 * 300KB 回显 + 窗口更新 + 半关闭
 ```
 
 或使用 MinGW Makefile：
@@ -203,12 +249,15 @@ make test
 已验证项：
 
 - 官方 `hashicorp/yamux` Go 客户端连接本库 echo 服务端并成功回显，证明帧格式与握手兼容。
-- 3 条不同优先级流并行传输 300 KB，验证窗口更新、背压、FIN 半关闭与心跳 RTT。
+- TCP 与 WebSocket 两种承载均完成并发流回显、窗口更新与 FIN 半关闭测试。
+- `yamux_ws_echo` / `yamux_ws_client` 示例端到端联调通过。
 - 帧编解码单测覆盖完整帧、半帧和非法版本。
 
-## 10. 已知边界
+## 11. 已知边界
 
 - 单线程模型：不提供跨线程锁；跨线程调用需通过 Mongoose 的 `mg_wakeup()` 把操作投递到事件循环线程。
-- 不自动重连；连接断开后由应用决定何时重建。
+- 自动重连只恢复传输与会话，不恢复旧流；应用需在 `YAMUX_EV_TRANSPORT_READY` 中重建业务流。
+- WebSocket 发送固定使用 BINARY 操作码；接收同时接受 BINARY 与 TEXT，避免代理改写操作码导致误判。
 - StreamID 使用 31 位可用空间，达到上限后 `yamux_open_stream()` 返回 NULL。
 - 最大入站帧长度受 `max_frame_size` 限制（默认 256 KB，且不小于 `max_window`）。
+- WebSocket 握手依赖 Mongoose 的 `mg_ws_cb` 保持安装，因此本库只接管 `c->fn`，不会替换 `c->pfn`。

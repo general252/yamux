@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 struct mg_connection;
+struct mg_http_message;
 struct mg_mgr;
 struct yamux_session;
 struct yamux_stream;
@@ -49,6 +50,13 @@ enum yamux_goaway_code {
   YAMUX_GOAWAY_INTERNAL_ERROR = 2
 };
 
+/* 底层传输类型，必须由配置显式指定，默认 TCP 保持向后兼容。
+ * TCP 直接使用字节流；WebSocket 把每个 yamux 帧封装为二进制消息。 */
+enum yamux_transport {
+  YAMUX_TRANSPORT_TCP = 0,
+  YAMUX_TRANSPORT_WEBSOCKET
+};
+
 /* 流生命周期状态，与 hashicorp/yamux 保持一致。
  * 本地与对端各自可独立发送 FIN，因此存在两个半关闭状态。 */
 enum yamux_stream_state {
@@ -72,7 +80,8 @@ enum yamux_error {
   YAMUX_ERR_BUSY = -5,
   YAMUX_ERR_PROTOCOL = -6,
   YAMUX_ERR_TIMEOUT = -7,
-  YAMUX_ERR_GOAWAY = -8
+  YAMUX_ERR_GOAWAY = -8,
+  YAMUX_ERR_TRANSPORT = -9 /* WebSocket 握手、关闭帧或底层传输故障 */
 };
 
 /* 投递给事件回调的事件类型。收到 CLOSED/RESET 后不得再使用 ed->stream。 */
@@ -88,7 +97,8 @@ enum yamux_event {
   YAMUX_EV_GOAWAY,              /* 本地发出或远端发来 GOAWAY */
   YAMUX_EV_BACKPRESSURE,        /* 本地发送队列达到高水位 */
   YAMUX_EV_WRITABLE,            /* 本地发送队列回落到低水位 */
-  YAMUX_EV_ERROR                /* 协议错误或传输层错误 */
+  YAMUX_EV_ERROR,               /* 协议错误或传输层错误 */
+  YAMUX_EV_TRANSPORT_READY      /* TCP 挂载完成或 WS 收到 101，可开始收发帧 */
 };
 
 /* 优先级共 4 级，0 最高；同级流按轮转顺序发送，避免大流独占带宽。 */
@@ -121,6 +131,11 @@ typedef void (*yamux_event_handler)(struct yamux_session *s, int ev,
 /* 会话配置。所有字节阈值均为“预留额度”，不是对端窗口大小。 */
 struct yamux_config {
   bool is_client;                     /* 客户端使用奇流号，服务端使用偶流号 */
+  int transport;                      /* 显式选择 TCP 或 WebSocket，默认 TCP */
+  const char *ws_subprotocol;         /* 可选 WebSocket 子协议，如 "yamux" */
+  bool auto_reconnect;                /* 连接异常断开后是否自动重连，默认关闭 */
+  uint32_t reconnect_min_ms;          /* 重连退避下限，默认 500 ms */
+  uint32_t reconnect_max_ms;          /* 重连退避上限，默认 5000 ms */
   uint32_t initial_window;            /* 对端初始额度，默认 256 KB */
   uint32_t max_window;                /* 本端可通告的最大接收窗口 */
   uint16_t accept_backlog;            /* 等待应用 accept 的入站流上限 */
@@ -156,23 +171,40 @@ int yamux_frame_decode(const uint8_t *src, size_t len,
  * 会话生命周期与 Mongoose 集成。
  * -------------------------------------------------------------------------- */
 
-/* 把会话挂到已有 Mongoose 连接上：库会替换 c->pfn 并链式调用原处理器。
+/* 把会话挂到已有 TCP 连接上：库会替换 c->pfn 并链式调用原处理器。
  * 重复调用返回同一会话；所有 API 必须在 mg_mgr_poll() 线程中调用。 */
 struct yamux_session *yamux_attach(struct mg_connection *c,
                                    const struct yamux_config *cfg,
                                    yamux_event_handler handler, void *user_data);
+
+/* WebSocket 服务端：在 MG_EV_HTTP_MSG 中先校验路径，再调用本函数完成握手
+ * 并在同一连接上挂载会话。内部会调用 mg_ws_upgrade()，因此不要再手工升级。
+ * cfg->transport 必须为 YAMUX_TRANSPORT_WEBSOCKET；返回 NULL 表示升级失败。 */
+struct yamux_session *yamux_ws_upgrade(struct mg_connection *c,
+                                       struct mg_http_message *hm,
+                                       const struct yamux_config *cfg,
+                                       yamux_event_handler handler,
+                                       void *user_data);
+
 /* 卸载会话但不关闭底层连接；所有流立即失效，不会派发关闭事件。 */
 void yamux_detach(struct yamux_session *s);
 struct mg_connection *yamux_session_conn(const struct yamux_session *s);
 struct yamux_session *yamux_session_from_conn(const struct mg_connection *c);
 
-/* 客户端便捷函数。DNS/连接事件会转发给 net_fn；为 NULL 时使用默认日志处理器。 */
+/* 客户端便捷函数：按 cfg->transport 选择 mg_connect() 或 mg_ws_connect()。
+ * TCP 用 tcp://；WebSocket 用 ws:// 或 wss://。DNS/连接/WS 事件均转发给 net_fn；
+ * 为 NULL 时使用默认日志处理器。URL 会被保存用于自动重连。 */
 struct mg_connection *yamux_connect(struct mg_mgr *mgr, const char *url,
                                     const struct yamux_config *cfg,
                                     yamux_event_handler handler, void *user_data,
                                     void (*net_fn)(struct mg_connection *, int,
                                                    void *),
                                     void *net_user_data);
+
+/* 查询当前会话使用的传输类型，返回 yamux_transport 枚举值。 */
+int yamux_session_transport(const struct yamux_session *s);
+/* 把传输类型或事件、错误值转换为便于打印的英文字符串。 */
+const char *yamux_transport_str(int transport);
 
 /* --------------------------------------------------------------------------
  * 流 API：全部非阻塞，且必须在 mg_mgr_poll() 线程中调用。

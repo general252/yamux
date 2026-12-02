@@ -33,6 +33,11 @@ void yamux_config_init(struct yamux_config *cfg) {
   if (cfg == NULL) return;
   memset(cfg, 0, sizeof(*cfg));
   cfg->is_client = true;
+  cfg->transport = YAMUX_TRANSPORT_TCP; /* 默认 TCP，保持旧调用方行为不变 */
+  cfg->ws_subprotocol = NULL;
+  cfg->auto_reconnect = false;
+  cfg->reconnect_min_ms = 500;
+  cfg->reconnect_max_ms = 5000;
   cfg->initial_window = YAMUX_DEFAULT_WINDOW;
   cfg->max_window = YAMUX_DEFAULT_WINDOW;
   cfg->accept_backlog = 64;
@@ -123,6 +128,7 @@ const char *yamux_error_str(int err) {
     case YAMUX_ERR_PROTOCOL: return "protocol error";
     case YAMUX_ERR_TIMEOUT: return "timeout";
     case YAMUX_ERR_GOAWAY: return "peer sent GOAWAY";
+    case YAMUX_ERR_TRANSPORT: return "transport error";
     default: return "unknown error";
   }
 }
@@ -155,6 +161,16 @@ const char *yamux_event_str(int ev) {
     case YAMUX_EV_BACKPRESSURE: return "BACKPRESSURE";
     case YAMUX_EV_WRITABLE: return "WRITABLE";
     case YAMUX_EV_ERROR: return "ERROR";
+    case YAMUX_EV_TRANSPORT_READY: return "TRANSPORT_READY";
+    default: return "UNKNOWN";
+  }
+}
+
+/* 传输类型字符串，仅用于日志与诊断。 */
+const char *yamux_transport_str(int transport) {
+  switch (transport) {
+    case YAMUX_TRANSPORT_TCP: return "TCP";
+    case YAMUX_TRANSPORT_WEBSOCKET: return "WEBSOCKET";
     default: return "UNKNOWN";
   }
 }

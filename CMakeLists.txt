@@ -23,7 +23,17 @@ target_link_libraries(yamux_echo PRIVATE yamux)
 add_executable(yamux_client examples/client.c)
 target_link_libraries(yamux_client PRIVATE yamux)
 
+add_executable(yamux_ws_echo examples/ws_echo.c)
+target_link_libraries(yamux_ws_echo PRIVATE yamux)
+
+add_executable(yamux_ws_client examples/ws_client.c)
+target_link_libraries(yamux_ws_client PRIVATE yamux)
+
 enable_testing()
 add_executable(test_yamux tests/test_yamux.c)
 target_link_libraries(test_yamux PRIVATE yamux)
 add_test(NAME yamux COMMAND test_yamux)
+
+add_executable(test_yamux_ws tests/test_yamux_ws.c)
+target_link_libraries(test_yamux_ws PRIVATE yamux)
+add_test(NAME yamux_ws COMMAND test_yamux_ws)

@@ -47,8 +47,8 @@ void yx_emit(struct yamux_session *s, int ev, struct yamux_stream *st,
   s->handler(s, ev, &ed, s->user_data);
 }
 
-/* 直接把已编码的帧头与载荷写入 Mongoose 发送缓冲。
- * 写入失败视为内存/传输故障，会话会被标记关闭。 */
+/* 把已编码的控制帧交给统一发送桥接层。WS 尚未完成握手时，
+ * yx_send_bytes() 会先暂存到 tx_pending，待 TRANSPORT_READY 后再发出。 */
 static int yx_send_preencoded(struct yamux_session *s,
                               const uint8_t hdr[YAMUX_HEADER_SIZE],
                               const void *payload, size_t len) {
@@ -56,8 +56,8 @@ static int yx_send_preencoded(struct yamux_session *s,
   if (s == NULL || s->closed || (c = s->c) == NULL || c->is_closing) {
     return YAMUX_ERR_CLOSED;
   }
-  if (!mg_send(c, hdr, YAMUX_HEADER_SIZE) ||
-      (len > 0 && !mg_send(c, payload, len))) {
+  if (yx_send_bytes(s, hdr, YAMUX_HEADER_SIZE) != YAMUX_OK ||
+      (len > 0 && yx_send_bytes(s, payload, len) != YAMUX_OK)) {
     s->last_error = YAMUX_ERR_NO_MEMORY;
     s->closed = true;
     c->is_closing = 1;
@@ -331,6 +331,20 @@ void yx_flush(struct yamux_session *s) {
                ? s->cfg.conn_tx_high_water - s->c->send.len
                : 0;
 
+  /* 优先发出握手前暂存的完整控制帧，保持 SYN 早于任何 DATA。 */
+  if (s->transport_ready && s->tx_pending.len > 0 &&
+      budget >= s->tx_pending.len) {
+    if (yx_send_bytes(s, s->tx_pending.buf, s->tx_pending.len) != YAMUX_OK) {
+      s->closed = true;
+      s->c->is_closing = 1;
+      yx_emit(s, YAMUX_EV_ERROR, NULL, NULL, 0,
+              (uint32_t) YAMUX_ERR_NO_MEMORY, 0, 0);
+      return;
+    }
+    budget -= s->tx_pending.len;
+    mg_iobuf_del(&s->tx_pending, 0, s->tx_pending.len);
+  }
+
   do {
     int pri;
     progress = false;
@@ -374,8 +388,8 @@ void yx_flush(struct yamux_session *s) {
         }
         yamux_header_encode(hdr, YAMUX_FRAME_DATA, flags, st->id,
                             (uint32_t) chunk);
-        if (!mg_send(s->c, hdr, sizeof(hdr)) ||
-            !mg_send(s->c, st->tx.buf, chunk)) {
+        if (yx_send_bytes(s, hdr, sizeof(hdr)) != YAMUX_OK ||
+            yx_send_bytes(s, st->tx.buf, chunk) != YAMUX_OK) {
           s->closed = true;
           s->c->is_closing = 1;
           yx_emit(s, YAMUX_EV_ERROR, NULL, NULL, 0,
@@ -699,7 +713,11 @@ int yamux_goaway(struct yamux_session *s, uint32_t code, bool close_conn) {
   rc = yx_send_preencoded(s, hdr, NULL, 0);
   yx_emit(s, YAMUX_EV_GOAWAY, NULL, NULL, 0, code, 0, 0);
   if (rc != YAMUX_OK) return rc;
-  if (close_conn && s->c != NULL) s->c->is_draining = 1;
+  if (close_conn) {
+    /* 应用主动下线不应触发自动重连。 */
+    s->suppress_reconnect = true;
+    if (s->c != NULL) s->c->is_draining = 1;
+  }
   return YAMUX_OK;
 }
 
@@ -722,13 +740,7 @@ size_t yamux_session_num_streams(const struct yamux_session *s) {
   return n;
 }
 
-/* 取回会话关联的底层 Mongoose 连接。 */
-struct mg_connection *yamux_session_conn(const struct yamux_session *s) {
-  return s != NULL ? s->c : NULL;
-}
-
-/* 从连接反查会话；只有挂载了本库的连接才返回非空。 */
-struct yamux_session *yamux_session_from_conn(const struct mg_connection *c) {
-  if (c == NULL || c->pfn != yx_conn_handler) return NULL;
-  return (struct yamux_session *) c->pfn_data;
+/* 返回会话实际使用的传输类型。 */
+int yamux_session_transport(const struct yamux_session *s) {
+  return s != NULL ? s->cfg.transport : YAMUX_TRANSPORT_TCP;
 }
