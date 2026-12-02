@@ -1,3 +1,4 @@
+/* 协议核心：帧处理、流状态机、流控、优先级调度与错误恢复。 */
 #include "yamux_internal.h"
 
 #include <limits.h>
@@ -5,6 +6,8 @@
 
 #define YX_MIN(a, b) ((a) < (b) ? (a) : (b))
 
+/* 创建流并挂入会话链表。收发窗口先从默认 256 KB 起算，
+ * 后续若配置了更大的窗口，会通过 SYN/SYN+ACK 的增量通告对端。 */
 static struct yamux_stream *yx_new_stream(struct yamux_session *s, uint32_t id,
                                           int state, uint8_t priority) {
   struct yamux_stream *st =
@@ -28,6 +31,7 @@ static struct yamux_stream *yx_new_stream(struct yamux_session *s, uint32_t id,
   return st;
 }
 
+/* 构造临时事件数据并调用应用回调；回调不得阻塞事件循环。 */
 void yx_emit(struct yamux_session *s, int ev, struct yamux_stream *st,
              const uint8_t *data, size_t len, uint32_t code, uint32_t ping_id,
              uint32_t rtt_ms) {
@@ -43,6 +47,8 @@ void yx_emit(struct yamux_session *s, int ev, struct yamux_stream *st,
   s->handler(s, ev, &ed, s->user_data);
 }
 
+/* 直接把已编码的帧头与载荷写入 Mongoose 发送缓冲。
+ * 写入失败视为内存/传输故障，会话会被标记关闭。 */
 static int yx_send_preencoded(struct yamux_session *s,
                               const uint8_t hdr[YAMUX_HEADER_SIZE],
                               const void *payload, size_t len) {
@@ -62,6 +68,7 @@ static int yx_send_preencoded(struct yamux_session *s,
   return YAMUX_OK;
 }
 
+/* 发送无载荷控制帧：Length 字段直接携带 SYN 窗口增量、PING ID 或 GOAWAY 码。 */
 int yx_send_value_frame(struct yamux_session *s, uint8_t type, uint16_t flags,
                         uint32_t stream_id, uint32_t value) {
   uint8_t hdr[YAMUX_HEADER_SIZE];
@@ -69,6 +76,7 @@ int yx_send_value_frame(struct yamux_session *s, uint8_t type, uint16_t flags,
   return yx_send_preencoded(s, hdr, NULL, 0);
 }
 
+/* 按流号线性查找活跃流；流数量有限，线性查找足够高效。 */
 struct yamux_stream *yx_find_stream(struct yamux_session *s, uint32_t id) {
   struct yamux_stream *st;
   if (s == NULL) return NULL;
@@ -78,6 +86,8 @@ struct yamux_stream *yx_find_stream(struct yamux_session *s, uint32_t id) {
   return NULL;
 }
 
+/* 从会话流链表与 accept 队列同时摘除流，派发终止事件后释放内存。
+ * 调用方必须保证之后不再访问该流指针。 */
 void yx_remove_stream(struct yamux_stream *st, int final_event) {
   struct yamux_session *s;
   struct yamux_stream **pp, *prev = NULL;
@@ -111,6 +121,9 @@ void yx_remove_stream(struct yamux_stream *st, int final_event) {
   mg_free(st);
 }
 
+/* 应用读走数据后计算可归还的窗口额度。
+ * 增量达到半个窗口时才发送 WINDOW_UPDATE，避免过多小控制帧；
+ * 入站流的 SYN_RECEIVED 状态会在同一帧上附带 ACK 完成握手。 */
 void yx_maybe_window_update(struct yamux_stream *st) {
   uint32_t delta;
   uint16_t flags = 0;
@@ -130,8 +143,9 @@ void yx_maybe_window_update(struct yamux_stream *st) {
   yx_send_value_frame(st->s, YAMUX_FRAME_WINDOW_UPDATE, flags, st->id, delta);
 }
 
-// Returns -1 on a protocol violation. *final_event receives the event to emit
-// after the frame payload has been delivered (0 when the stream stays alive).
+/* 处理帧上的 ACK/FIN/RST 标志并推进流状态。
+ * 返回 -1 表示协议违规；*final_event 记录载荷交付后才应派发的终止事件，
+ * 这样带 FIN 的 DATA 帧不会因流被提前回收而丢失数据。 */
 static int yx_process_flags(struct yamux_stream *st, uint16_t flags,
                             int *final_event) {
   *final_event = 0;
@@ -164,6 +178,8 @@ static int yx_process_flags(struct yamux_stream *st, uint16_t flags,
   return 0;
 }
 
+/* 统一的会话级故障入口：先通知应用，再发送 GOAWAY 并进入排空状态。
+ * 调用后会话不再处理入站帧，但已排队的数据仍可写出。 */
 void yx_fail(struct yamux_session *s, int err, uint32_t code,
              const char *message) {
   struct mg_connection *c;
@@ -181,6 +197,7 @@ void yx_fail(struct yamux_session *s, int err, uint32_t code,
   s->closed = true;
 }
 
+/* 处理一个完整帧：先校验字段，再按类型分派到流、心跳或 GOAWAY 逻辑。 */
 int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
                      const uint8_t *payload) {
   struct yamux_stream *st;
@@ -208,7 +225,7 @@ int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
           s->accept_count >= s->cfg.accept_backlog) {
         yx_send_value_frame(s, YAMUX_FRAME_WINDOW_UPDATE, YAMUX_FLAG_RST,
                             h->stream_id, 0);
-        return YAMUX_OK;  // Data payload is discarded with the frame
+        return YAMUX_OK;  /* 拒绝建流，整帧载荷随帧一起丢弃 */
       }
       st = yx_new_stream(s, h->stream_id, YAMUX_STREAM_SYN_RECEIVED, 0);
       if (st == NULL) {
@@ -225,8 +242,9 @@ int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
     }
 
     st = yx_find_stream(s, h->stream_id);
-    if (st == NULL) return YAMUX_OK;  // Frame for a reset stream: ignore
+    if (st == NULL) return YAMUX_OK;  /* 流已回收，忽略迟到帧 */
 
+    /* 先应用标志位与载荷，再处理终止事件，保证 FIN 帧的数据不丢失。 */
     {
       int final_event = 0;
       if (yx_process_flags(st, flags, &final_event) != 0) {
@@ -242,7 +260,7 @@ int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
                     "send window overflow");
             return YAMUX_ERR_PROTOCOL;
           }
-          st->send_window += h->length;
+          st->send_window += h->length;  /* 归还对端授予的发送额度 */
           yx_emit(s, YAMUX_EV_WINDOW_UPDATE, st, NULL, 0, 0, 0, 0);
         }
       } else if (h->length > 0) {
@@ -265,6 +283,7 @@ int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
     return YAMUX_OK;
   }
 
+  /* 心跳：收到 SYN 原样回显 ID；收到匹配的 ACK 则计算 RTT 并清除在途标记。 */
   if (h->type == YAMUX_FRAME_PING) {
     if ((flags & YAMUX_FLAG_SYN) != 0) {
       uint8_t hdr[YAMUX_HEADER_SIZE];
@@ -279,6 +298,8 @@ int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
     return YAMUX_OK;
   }
 
+  /* 收到正常 GOAWAY 后停止创建新流，但已有流继续收发；
+   * 错误 GOAWAY 视为协议故障。 */
   if (h->type == YAMUX_FRAME_GOAWAY) {
     if (h->length == YAMUX_GOAWAY_NORMAL) {
       s->remote_goaway = true;
@@ -295,6 +316,9 @@ int yx_process_frame(struct yamux_session *s, const struct yamux_header *h,
   return YAMUX_ERR_PROTOCOL;
 }
 
+/* 发送调度器：按优先级从高到低、同级轮转，把各流待发数据封装成 DATA 帧。
+ * 每轮每条流最多发送一个分片，避免单条大流长期占用连接；
+ * 总预算由连接发送高水位决定，实现连接级背压。 */
 void yx_flush(struct yamux_session *s) {
   struct yamux_stream *st;
   size_t budget, frame_max;
@@ -317,7 +341,7 @@ void yx_flush(struct yamux_session *s) {
         if (st->priority == pri) count++;
       }
       if (count == 0) continue;
-      start = s->rr[pri] % count;
+      start = s->rr[pri] % count;  /* 从上次轮转位置之后开始扫描 */
       for (st = s->streams; st != NULL && budget > YAMUX_HEADER_SIZE;
            st = st->next) {
         uint8_t hdr[YAMUX_HEADER_SIZE];
@@ -334,6 +358,7 @@ void yx_flush(struct yamux_session *s) {
           flags |= YAMUX_FLAG_ACK;
           st->state = YAMUX_STREAM_ESTABLISHED;
         }
+        /* 半关闭时把 FIN 附在最后一片数据上，保证字节与结束标志顺序一致。 */
         if (st->close_after_tx && chunk == st->tx.len) {
           flags |= YAMUX_FLAG_FIN;
           st->local_fin = true;
@@ -361,12 +386,12 @@ void yx_flush(struct yamux_session *s) {
         budget -= chunk + YAMUX_HEADER_SIZE;
         progress = true;
         s->rr[pri] = (uint8_t) ((seen) % count);
-        break;  // One chunk per stream per pass, then rotate
+        break;  /* 本轮该流只发一个分片，随后轮转到下一条流 */
       }
     }
   } while (progress && budget > YAMUX_HEADER_SIZE);
 
-  // Emit a FIN control frame once a half-closing stream has no data left.
+  /* 队列已排空的半关闭流发送独立的 FIN 控制帧。 */
   for (st = s->streams; st != NULL; st = st->next) {
     uint16_t flags = YAMUX_FLAG_FIN;
     if (!st->close_after_tx || st->tx.len != 0) continue;
@@ -384,6 +409,8 @@ void yx_flush(struct yamux_session *s) {
   }
 }
 
+/* 根据发送缓冲水位更新背压：连接级暂停 socket 读取，
+ * 流级仅派发边沿事件，避免重复通知应用。 */
 void yx_update_backpressure(struct yamux_session *s) {
   struct yamux_stream *st;
   struct mg_connection *c;
@@ -406,6 +433,7 @@ void yx_update_backpressure(struct yamux_session *s) {
   }
 }
 
+/* 每次事件循环轮询时调用：先刷新发送与背压，再检查心跳和流超时。 */
 void yx_tick(struct yamux_session *s, uint64_t now) {
   struct yamux_stream *st, *next;
   if (s == NULL || s->closed) return;
@@ -413,6 +441,7 @@ void yx_tick(struct yamux_session *s, uint64_t now) {
   yx_flush(s);
   yx_update_backpressure(s);
 
+  /* 同一时刻只允许一个在途心跳；超时未应答判定连接故障。 */
   if (s->cfg.keepalive_ms > 0 && !s->local_goaway && !s->remote_goaway) {
     if (s->ping_id_inflight == 0 &&
         mg_timer_expired(&s->keepalive_expire, s->cfg.keepalive_ms, now)) {
@@ -427,6 +456,7 @@ void yx_tick(struct yamux_session *s, uint64_t now) {
     }
   }
 
+  /* 先保存 next，因为超时回收会释放当前流。 */
   for (st = s->streams; st != NULL; st = next) {
     next = st->next;
     if (s->cfg.stream_open_timeout_ms > 0 &&
@@ -446,10 +476,12 @@ void yx_tick(struct yamux_session *s, uint64_t now) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Public stream API
-// ---------------------------------------------------------------------------
+/* --------------------------------------------------------------------------
+ * 公开流 API：均为非阻塞调用。
+ * -------------------------------------------------------------------------- */
 
+/* 分配流号并发送 SYN 帧。若最大窗口大于默认 256 KB，
+ * 差额作为 SYN 帧的 Length 一并告知对端。 */
 struct yamux_stream *yamux_open_stream(struct yamux_session *s,
                                        uint8_t priority, void *user_data) {
   struct yamux_stream *st;
@@ -479,6 +511,8 @@ struct yamux_stream *yamux_open_stream(struct yamux_session *s,
   return st;
 }
 
+/* 从入站队列取出最早收到的流。yx_maybe_window_update() 会附带 ACK，
+ * 因此调用后该流进入 ESTABLISHED，应用可以立即读写。 */
 struct yamux_stream *yamux_accept_stream(struct yamux_session *s) {
   struct yamux_stream *st;
   if (s == NULL || (st = s->accept_head) == NULL) return NULL;
@@ -487,7 +521,7 @@ struct yamux_stream *yamux_accept_stream(struct yamux_session *s) {
   s->accept_count--;
   st->accept_next = NULL;
   st->queued_for_accept = false;
-  yx_maybe_window_update(st);  // SYN+ACK with the advertised window delta
+  yx_maybe_window_update(st);  /* 发送 SYN+ACK 并附带窗口增量 */
   yx_flush(s);
   return st;
 }
@@ -520,6 +554,8 @@ size_t yamux_stream_readable(const struct yamux_stream *st) {
   return st != NULL ? st->rx.len : 0;
 }
 
+/* 可写额度同时受本端队列高水位与对端发送窗口限制。
+ * 半关闭或已终止的流一律返回 0。 */
 size_t yamux_stream_writable(const struct yamux_stream *st) {
   size_t room;
   if (st == NULL || st->s == NULL || st->s->closed) return 0;
@@ -534,6 +570,7 @@ size_t yamux_stream_writable(const struct yamux_stream *st) {
   return YX_MIN(room, (size_t) st->send_window);
 }
 
+/* 从流的接收缓冲读取数据；读走后立即尝试归还窗口额度。 */
 int yamux_stream_read(struct yamux_stream *st, void *buf, size_t len,
                       size_t *n) {
   size_t take;
@@ -549,6 +586,8 @@ int yamux_stream_read(struct yamux_stream *st, void *buf, size_t len,
   return YAMUX_OK;
 }
 
+/* 非阻塞写入：先按可写额度截断，再把数据放入本地队列并预留发送窗口。
+ * 短写入是正常情况，应用应等待 WINDOW_UPDATE/WRITABLE 后继续。 */
 int yamux_stream_write(struct yamux_stream *st, const void *buf, size_t len,
                        size_t *n) {
   size_t take;
@@ -577,6 +616,8 @@ int yamux_stream_write(struct yamux_stream *st, const void *buf, size_t len,
   return YAMUX_OK;
 }
 
+/* 半关闭写方向：FIN 必须排在已排队数据之后。
+ * 如果对端已经 FIN，则补发本端 FIN 并立即完成流的生命周期。 */
 int yamux_stream_close(struct yamux_stream *st) {
   uint16_t flags = YAMUX_FLAG_FIN;
   if (st == NULL || st->s == NULL) return YAMUX_ERR_INVALID;
@@ -585,7 +626,7 @@ int yamux_stream_close(struct yamux_stream *st) {
     return YAMUX_OK;
   }
   if (st->state == YAMUX_STREAM_REMOTE_CLOSED) {
-    // The peer has sent FIN; we must still send ours before completing.
+    /* 对端已发 FIN，本端仍需补发 FIN 后才能结束流。 */
     yx_send_value_frame(st->s, YAMUX_FRAME_WINDOW_UPDATE, YAMUX_FLAG_FIN,
                         st->id, 0);
     st->local_fin = true;
@@ -603,7 +644,7 @@ int yamux_stream_close(struct yamux_stream *st) {
     st->close_deadline_ms = mg_millis() + st->s->cfg.stream_close_timeout_ms;
   }
   if (st->tx.len > 0) {
-    st->close_after_tx = true;  // FIN is emitted after queued data
+    st->close_after_tx = true;  /* 待数据排空后再补发 FIN */
   } else {
     yx_send_value_frame(st->s, YAMUX_FRAME_WINDOW_UPDATE, flags, st->id, 0);
   }
@@ -611,6 +652,7 @@ int yamux_stream_close(struct yamux_stream *st) {
   return YAMUX_OK;
 }
 
+/* 硬关闭：发送 RST 并立即回收流，未读和未发数据全部丢弃。 */
 int yamux_stream_reset(struct yamux_stream *st) {
   if (st == NULL || st->s == NULL) return YAMUX_ERR_INVALID;
   yx_send_value_frame(st->s, YAMUX_FRAME_WINDOW_UPDATE, YAMUX_FLAG_RST, st->id,
@@ -620,10 +662,11 @@ int yamux_stream_reset(struct yamux_stream *st) {
   return YAMUX_OK;
 }
 
-// ---------------------------------------------------------------------------
-// Public session API
-// ---------------------------------------------------------------------------
+/* --------------------------------------------------------------------------
+ * 公开会话 API。
+ * -------------------------------------------------------------------------- */
 
+/* 发送一个心跳请求。同时只允许一个在途请求，否则返回 YAMUX_ERR_BUSY。 */
 int yamux_ping(struct yamux_session *s, uint32_t *ping_id) {
   uint32_t id;
   uint8_t hdr[YAMUX_HEADER_SIZE];
@@ -645,6 +688,7 @@ int yamux_ping(struct yamux_session *s, uint32_t *ping_id) {
   return YAMUX_OK;
 }
 
+/* 通知对端不再创建新流。close_conn 为 true 时进入排空状态并随后关闭连接。 */
 int yamux_goaway(struct yamux_session *s, uint32_t code, bool close_conn) {
   uint8_t hdr[YAMUX_HEADER_SIZE];
   int rc;
@@ -659,14 +703,17 @@ int yamux_goaway(struct yamux_session *s, uint32_t code, bool close_conn) {
   return YAMUX_OK;
 }
 
+/* 优雅关闭会话：发送正常 GOAWAY，并在数据排空后关闭底层连接。 */
 int yamux_session_close(struct yamux_session *s) {
   return yamux_goaway(s, YAMUX_GOAWAY_NORMAL, true);
 }
 
+/* 会话或底层连接是否已终止。 */
 bool yamux_session_is_closed(const struct yamux_session *s) {
   return s == NULL ? true : s->closed || (s->c != NULL && s->c->is_closing);
 }
 
+/* 统计当前仍存活的流数量，包括尚未被应用 accept 的流。 */
 size_t yamux_session_num_streams(const struct yamux_session *s) {
   struct yamux_stream *st;
   size_t n = 0;
@@ -675,10 +722,12 @@ size_t yamux_session_num_streams(const struct yamux_session *s) {
   return n;
 }
 
+/* 取回会话关联的底层 Mongoose 连接。 */
 struct mg_connection *yamux_session_conn(const struct yamux_session *s) {
   return s != NULL ? s->c : NULL;
 }
 
+/* 从连接反查会话；只有挂载了本库的连接才返回非空。 */
 struct yamux_session *yamux_session_from_conn(const struct mg_connection *c) {
   if (c == NULL || c->pfn != yx_conn_handler) return NULL;
   return (struct yamux_session *) c->pfn_data;

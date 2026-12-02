@@ -1,21 +1,26 @@
+/* 帧编解码实现：所有多字节字段按大端序读写。 */
 #include "yamux.h"
 
 #include <string.h>
 
+/* 从两个字节解析大端 uint16。 */
 static uint16_t be16(const uint8_t *p) {
   return (uint16_t) (((uint16_t) p[0] << 8) | (uint16_t) p[1]);
 }
 
+/* 从四个字节解析大端 uint32。 */
 static uint32_t be32(const uint8_t *p) {
   return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) |
          ((uint32_t) p[2] << 8) | (uint32_t) p[3];
 }
 
+/* 按大端序写入 uint16。 */
 static void put16(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t) (v >> 8);
   p[1] = (uint8_t) v;
 }
 
+/* 按大端序写入 uint32。 */
 static void put32(uint8_t *p, uint32_t v) {
   p[0] = (uint8_t) (v >> 24);
   p[1] = (uint8_t) (v >> 16);
@@ -23,6 +28,7 @@ static void put32(uint8_t *p, uint32_t v) {
   p[3] = (uint8_t) v;
 }
 
+/* 把配置恢复为默认值；客户端奇流号、30 秒心跳、256 KB 窗口。 */
 void yamux_config_init(struct yamux_config *cfg) {
   if (cfg == NULL) return;
   memset(cfg, 0, sizeof(*cfg));
@@ -41,6 +47,7 @@ void yamux_config_init(struct yamux_config *cfg) {
   cfg->conn_tx_low_water = 256u * 1024u;
 }
 
+/* 把逻辑帧头编码成 12 字节大端缓冲区。 */
 void yamux_header_encode(uint8_t dst[YAMUX_HEADER_SIZE], uint8_t type,
                          uint16_t flags, uint32_t stream_id, uint32_t length) {
   dst[0] = YAMUX_VERSION;
@@ -50,6 +57,7 @@ void yamux_header_encode(uint8_t dst[YAMUX_HEADER_SIZE], uint8_t type,
   put32(dst + 8, length);
 }
 
+/* 解析帧头并做基础合法性检查；返回 0 成功，-1 表示非法。 */
 int yamux_header_decode(const uint8_t src[YAMUX_HEADER_SIZE],
                         struct yamux_header *h) {
   if (src == NULL || h == NULL) return -1;
@@ -60,22 +68,24 @@ int yamux_header_decode(const uint8_t src[YAMUX_HEADER_SIZE],
   h->length = be32(src + 8);
   if (h->version != YAMUX_VERSION) return -1;
   if (h->type > YAMUX_FRAME_GOAWAY) return -1;
+  /* DATA / WINDOW_UPDATE 必须属于某条流；会话控制帧流号必须为 0。 */
   if (h->stream_id == 0 &&
       (h->type == YAMUX_FRAME_DATA || h->type == YAMUX_FRAME_WINDOW_UPDATE))
     return -1;
   return 0;
 }
 
-// Only DATA frames carry a payload. For all other types, Length is a value
-// (window delta, ping id or goaway code), not a byte count.
+/* 只有 DATA 帧携带载荷；其他帧的 Length 是控制值而不是字节数。 */
 static size_t frame_payload_len(const struct yamux_header *h) {
   return h->type == YAMUX_FRAME_DATA ? (size_t) h->length : 0;
 }
 
+/* 返回整帧字节数，供重组缓冲计算需要丢弃的长度。 */
 size_t yamux_frame_size(const struct yamux_header *h) {
   return h != NULL ? YAMUX_HEADER_SIZE + frame_payload_len(h) : 0;
 }
 
+/* 把帧头与可选载荷写入目标缓冲区；空间不足或参数非法时返回 0。 */
 size_t yamux_frame_encode(uint8_t *dst, size_t dst_len,
                           const struct yamux_header *h, const void *payload) {
   size_t plen;
@@ -88,6 +98,7 @@ size_t yamux_frame_encode(uint8_t *dst, size_t dst_len,
   return YAMUX_HEADER_SIZE + plen;
 }
 
+/* 从连续缓冲中尝试取出一帧，payload 指针直接指向 src 内部。 */
 int yamux_frame_decode(const uint8_t *src, size_t len,
                        struct yamux_header *h, const uint8_t **payload) {
   size_t plen;
@@ -100,6 +111,7 @@ int yamux_frame_decode(const uint8_t *src, size_t len,
   return 1;
 }
 
+/* 以下三个函数把枚举值转换为便于日志输出的英文名称。 */
 const char *yamux_error_str(int err) {
   switch (err) {
     case YAMUX_OK: return "ok";

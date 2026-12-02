@@ -1,7 +1,10 @@
+/* Mongoose 适配层：接管连接事件、重组帧流、挂载与卸载会话。 */
 #include "yamux_internal.h"
 
 #include <string.h>
 
+/* 连接关闭或会话卸载时释放所有残留流。
+ * final_event 非 0 时会先向应用派发终止事件，使资源可被正确回收。 */
 static void yx_free_all_streams(struct yamux_session *s, int final_event) {
   struct yamux_stream *st, *next;
   for (st = s->streams; st != NULL; st = next) {
@@ -20,6 +23,8 @@ static void yx_free_all_streams(struct yamux_session *s, int final_event) {
   s->accept_count = 0;
 }
 
+/* 把 Mongoose 的 recv 缓冲搬入会话重组缓冲，再逐帧解析。
+ * 半帧会保留到下次 READ；非法帧会终止整个会话。 */
 static void yx_read(struct yamux_session *s, struct mg_connection *c) {
   struct yamux_header h;
   const uint8_t *payload;
@@ -49,7 +54,7 @@ static void yx_read(struct yamux_session *s, struct mg_connection *c) {
       mg_iobuf_del(&s->frame_rx, 0, s->frame_rx.len);
       break;
     }
-    if (rc == 0) break;  // Wait for the rest of the frame
+    if (rc == 0) break;  /* 帧不完整，等待后续 READ 数据 */
     if (h.type == YAMUX_FRAME_DATA && h.length > s->cfg.max_frame_size) {
       yx_fail(s, YAMUX_ERR_PROTOCOL, YAMUX_GOAWAY_PROTOCOL_ERROR,
               "frame too large");
@@ -64,6 +69,8 @@ static void yx_read(struct yamux_session *s, struct mg_connection *c) {
   yx_update_backpressure(s);
 }
 
+/* yamux 的 Mongoose 事件入口。先链式调用原有处理器，再执行协议逻辑：
+ * READ 负责重组与解帧，WRITE/POLL 负责发送、心跳和超时，CLOSE 负责清理。 */
 void yx_conn_handler(struct mg_connection *c, int ev, void *ev_data) {
   struct yamux_session *s = (struct yamux_session *) (c != NULL
                                                           ? c->pfn_data
@@ -120,9 +127,10 @@ struct yamux_session *yamux_attach(struct mg_connection *c,
   struct yamux_config local;
   if (c == NULL) return NULL;
   if (c->pfn == yx_conn_handler && c->pfn_data != NULL) {
-    return (struct yamux_session *) c->pfn_data;  // Already attached
+    return (struct yamux_session *) c->pfn_data; /* 已挂载，直接复用 */
   }
 
+  /* 复制配置后修正非法阈值，确保高低水位与窗口大小关系合理。 */
   if (cfg == NULL) {
     yamux_config_init(&local);
   } else {
@@ -157,6 +165,7 @@ struct yamux_session *yamux_attach(struct mg_connection *c,
   s->user_data = user_data;
   s->prev_pfn = c->pfn;
   s->prev_pfn_data = c->pfn_data;
+  /* 客户端从奇流号开始，服务端从偶流号开始，步长均为 2。 */
   s->next_stream_id = local.is_client ? 1 : 2;
   s->keepalive_expire = 0;
 
@@ -165,6 +174,7 @@ struct yamux_session *yamux_attach(struct mg_connection *c,
   return s;
 }
 
+/* 卸载会话并恢复原有网络处理器，不关闭底层连接。 */
 void yamux_detach(struct yamux_session *s) {
   struct mg_connection *c;
   if (s == NULL || s->detaching) return;
@@ -183,6 +193,7 @@ void yamux_detach(struct yamux_session *s) {
   mg_free(s);
 }
 
+/* 默认网络事件处理器：只记录连接错误。 */
 static void yx_default_net_handler(struct mg_connection *c, int ev,
                                    void *ev_data) {
   if (ev == MG_EV_ERROR) {
@@ -191,6 +202,7 @@ static void yx_default_net_handler(struct mg_connection *c, int ev,
   (void) c;
 }
 
+/* 建立 TCP/TLS 连接并立即挂载 yamux 会话；网络事件仍交给 net_fn。 */
 struct mg_connection *yamux_connect(struct mg_mgr *mgr, const char *url,
                                     const struct yamux_config *cfg,
                                     yamux_event_handler handler, void *user_data,
